@@ -1,19 +1,22 @@
-name: Widget bridge prototype
+name: Build IPA from upstream branch (artifact only)
 
-# 实验性工作流：给「侧载无法使用 App Group」的场景做的 Widget 数据通道原型。
-# App 把 SQLite 快照写进 Keychain，Widget 扩展从 Keychain 还原快照后照旧用 SQLite 查询。
-# 产物是独立 Release 资产（widgetbridge-<tag>），不进 preview.json / stable.json。
+# 临时分支构建工作流：从上游指定分支/标签源码构建未签名 IPA（内置 widget bridge 补丁），
+# 仅上传 Actions artifact，不发布 GitHub Release，也不修改 preview.json / stable.json。
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "上游 tag（默认 v2.6.0-rc3；补丁上下文需匹配）"
+      ref:
+        description: "上游分支或标签（默认 fix/ios-live-activity-compact-course-name）"
         type: string
-        default: "v2.6.0-rc3"
+        default: "fix/ios-live-activity-compact-course-name"
+      version:
+        description: "CFBundleShortVersionString（默认 2.6.1-preview.21）"
+        type: string
+        default: "2.6.1-preview.21"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: widget-bridge
@@ -55,7 +58,7 @@ jobs:
           sudo xcode-select --switch "$chosen/Contents/Developer"
           xcodebuild -version
 
-      - name: Clone upstream at tag
+      - name: Clone upstream at ref
         shell: bash
         env:
           GIT_LFS_SKIP_SMUDGE: "1"
@@ -63,7 +66,7 @@ jobs:
           set -euo pipefail
           rm -rf "$UPSTREAM_DIR"
           mkdir -p "$(dirname "$UPSTREAM_DIR")"
-          git clone --depth 1 --branch "${{ inputs.tag }}" \
+          git clone --depth 1 --branch "${{ inputs.ref }}" \
             "https://github.com/$UPSTREAM_REPO.git" "$UPSTREAM_DIR"
           echo "UPSTREAM_COMMIT=$(git -C "$UPSTREAM_DIR" rev-parse HEAD)" >> "$GITHUB_ENV"
 
@@ -107,7 +110,7 @@ jobs:
         working-directory: ${{ github.workspace }}/.work/upstream
         run: |
           set -euo pipefail
-          VERSION="${{ inputs.tag }}"
+          VERSION="${{ inputs.version }}"
           VERSION="${VERSION#v}"
           BASE="${VERSION%%-*}"
           IFS='.' read -r MAJ MIN PAT <<< "$BASE"
@@ -133,41 +136,24 @@ jobs:
             | tee "$IPA_DIR/metadata.json"
           ls -lh "$IPA_DIR"
 
-      - name: Publish prototype release
-        shell: bash
-        run: |
-          set -euo pipefail
-          NOTES="$RUNNER_TEMP/widget-bridge-notes.md"
-          {
-            echo "**实验性构建：Widget Keychain 桥接原型**（不在 preview.json / stable.json 中）"
-            echo
-            echo "上游 tag：\`${{ inputs.tag }}\`（commit \`$UPSTREAM_COMMIT\`）"
-            echo
-            echo "改动："
-            echo "- App 在 \`updateWidget\` / 进入后台时，把 \`bugaoshan.db\` 快照写入 Keychain（默认 access group）"
-            echo "- Widget 扩展读不到 App Group 时，从 Keychain 还原快照到自己的缓存目录，再走原有 SQLite 查询"
-            echo "- 小组件设置（显示明天/配色/密度）也同步进 Keychain"
-            echo
-            echo "安装：SideStore → 导入本 IPA → 出现 App Contains Extensions 时选 **Keep App Extensions (Use Main Profile)**。"
-            echo "验证：打开 App（进入课表页）→ 回桌面 → 添加小组件。若仍为空，空状态的周次位置会显示 \`bridge:<状态码>\`："
-            echo "\`kc-...\` 表示 Keychain 读取失败（扩展与 App 不同 access group），\`ok\` 表示已读到快照但库里没课。"
-          } > "$NOTES"
-          TAG="widgetbridge-${VERSION}"
-          IPA="$IPA_DIR/Bugaoshan-$VERSION-widgetbridge.ipa"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # immutable release：不能覆盖旧资产，换一个带 run id 的 tag
-            TAG="${TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          fi
-          gh release create "$TAG" "$IPA" --title "Widget bridge ${VERSION} 实验版" --notes-file "$NOTES" --prerelease
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-${{ inputs.version }}-${{ github.run_number }}
+          path: ${{ github.workspace }}/.work/ipa/Bugaoshan-${{ env.VERSION }}-widgetbridge.ipa
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Job summary
         if: always()
         shell: bash
         run: |
           {
-            echo "### Widget bridge ${VERSION} 实验版"
+            echo "### Bugaoshan branch IPA (artifact only)"
             echo
-            echo "- 上游 tag: \`${{ inputs.tag }}\`"
+            echo "- Upstream ref: \`${{ inputs.ref }}\`"
+            echo "- Upstream commit: \`${UPSTREAM_COMMIT:-unknown}\`"
+            echo "- Version: \`${{ inputs.version }}\`"
             echo "- Flutter: \`${FLUTTER_VERSION:-unknown}\`（${FLUTTER_SOURCE:-unknown}）"
-            echo "- Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/widgetbridge-$VERSION"
+            echo "- 仅上传 Actions artifact，不发布 Release、不修改源 JSON。"
           } >> "$GITHUB_STEP_SUMMARY"
