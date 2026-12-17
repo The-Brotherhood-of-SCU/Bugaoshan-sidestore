@@ -122,6 +122,21 @@ GitHub Actions → **Sync upstream** → *Run workflow*：
 - 想重打同一个 tag：加 `force=true`（会发布到 `rebuild-*` 独立 Release，并把 JSON 的 `downloadURL` 指过去；
   因为 `version` 不变，SideStore 不会提示更新，需要手动重装一次）。
 
+### 调试构建（任意上游分支）
+
+只想验证上游某个还没发版的分支时，用 **Debug build (upstream ref, artifact only)** →
+*Run workflow*（只手动触发，不会自动跑）：
+
+| 输入 | 说明 |
+| --- | --- |
+| `ref` | 上游分支、标签或 commit，默认 `main`（如 `fix/ios-live-activity-compact-course-name`） |
+| `version` | 可选，`CFBundleShortVersionString`；留空时用上游 `pubspec.yaml` 的版本号拼 `-debug.<run_number>` |
+
+产物是未签名的 release 配置 IPA，只上传为 Actions artifact（保留 7 天），**不发布 Release、
+不修改任何源 JSON / 镜像源**。工作流会尽力套用 `patches/widget-bridge.patch`（先 `git apply`，
+再尝试 fuzz）；若分支改动导致补丁失配，会告警并跳过补丁继续编译，summary 的 `WIDGET_BRIDGE`
+字段标明 `applied` / `applied-fuzzy` / `skipped`。正式发布流程仍严格要求补丁成功。
+
 ### 本地跑脚本
 
 ```bash
@@ -152,6 +167,7 @@ site/index.html              # GitHub Pages 落地页（含一键添加深链）
 assets/                      # 图标与截图（来自上游）
 .github/workflows/sync.yml          # 定时 / 手动同步入口
 .github/workflows/build-release.yml # 构建 + 发布 + 更新 JSON（可复用）
+.github/workflows/build.yml         # 调试构建：任意上游分支 → artifact（不发布）
 .github/workflows/validate.yml      # 单测与 JSON 校验
 .github/workflows/pages.yml         # Pages 部署
 ```

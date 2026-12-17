@@ -1,0 +1,231 @@
+name: Debug build (upstream ref, artifact only)
+
+# 调试专用工作流：手动指定上游分支/标签/commit，现场编译未签名 IPA，只上传 Actions artifact。
+# 不发布 GitHub Release，不写 preview.json / stable.json / 镜像源，也没有自动触发。
+# 正式分发仍走 sync.yml → build-release.yml。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "上游分支、标签或 commit（任意分支，默认 main）"
+        required: true
+        type: string
+        default: "main"
+      version:
+        description: "CFBundleShortVersionString（留空=上游 pubspec 版本号 + -debug.<run_number>）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-build-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Debug build ${{ inputs.ref }}
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      UPSTREAM_REPO: The-Brotherhood-of-SCU/Bugaoshan
+      UPSTREAM_DIR: ${{ github.workspace }}/.work/upstream
+      IPA_DIR: ${{ github.workspace }}/.work/ipa
+      PUB_HOSTED_URL: https://pub.flutter-io.cn
+      COCOAPODS_DISABLE_STATS: "true"
+      FLUTTER_VERSION_OVERRIDE: ${{ vars.FLUTTER_VERSION }}
+      # 只用 env 传递 dispatch 输入，避免把用户输入直接拼进 shell 脚本。
+      REF: ${{ inputs.ref }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          chosen=""
+          for candidate in \
+            /Applications/Xcode_26.3.app \
+            /Applications/Xcode_26.2.app \
+            /Applications/Xcode_26.1.app \
+            /Applications/Xcode_26.0.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then
+              chosen="$candidate"
+              break
+            fi
+          done
+          if [ -z "$chosen" ]; then
+            chosen="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$chosen" ]; then
+            echo "::error::找不到可用的 Xcode"
+            exit 1
+          fi
+          echo "使用 $chosen"
+          sudo xcode-select --switch "$chosen/Contents/Developer"
+          xcodebuild -version
+
+      - name: Clone upstream at ref
+        shell: bash
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+          if [ -z "$REF" ] || [ "${REF#-}" != "$REF" ]; then
+            echo "::error::上游 ref 为空或以 - 开头：$REF"
+            exit 1
+          fi
+          rm -rf "$UPSTREAM_DIR"
+          mkdir -p "$UPSTREAM_DIR"
+          git -C "$UPSTREAM_DIR" init -q
+          git -C "$UPSTREAM_DIR" remote add origin "https://github.com/$UPSTREAM_REPO.git"
+          # fetch 比 clone --branch 更宽松：分支、标签、完整 commit SHA 都可以。
+          git -C "$UPSTREAM_DIR" fetch --depth 1 origin "$REF"
+          git -C "$UPSTREAM_DIR" checkout --detach -q FETCH_HEAD
+          echo "UPSTREAM_COMMIT=$(git -C "$UPSTREAM_DIR" rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "UPSTREAM_DATE=$(git -C "$UPSTREAM_DIR" log -1 --format=%cs)" >> "$GITHUB_ENV"
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if [ -z "$version" ]; then
+            base="$(sed -n 's/^version:[[:space:]]*//p' "$UPSTREAM_DIR/pubspec.yaml" | head -n 1 | cut -d+ -f1)"
+            base="${base%%-*}"
+            if [ -z "$base" ]; then
+              echo "::error::无法从上游 pubspec.yaml 读取版本号，请填写 version 输入"
+              exit 1
+            fi
+            version="$base-debug.${GITHUB_RUN_NUMBER}"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version 格式非法：$version（需为 X.Y.Z 或 X.Y.Z-预发布后缀）"
+            exit 1
+          fi
+          base="${version%%-*}"
+          IFS='.' read -r maj min pat <<< "$base"
+          build_number=$((10#$maj * 10000 + 10#$min * 100 + 10#$pat))
+          {
+            echo "version=$version"
+            echo "build_number=$build_number"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "VERSION=$version"
+            echo "BUILD_NUMBER=$build_number"
+          } >> "$GITHUB_ENV"
+          echo "调试构建版本：$version ($build_number)"
+
+      - name: Apply widget bridge patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/patches/widget-bridge.patch"
+          cd "$UPSTREAM_DIR"
+          if git apply --verbose "$PATCH" 2>/dev/null; then
+            WIDGET_BRIDGE=applied
+          else
+            git checkout -- . && git clean -fd
+            if patch -p1 -F3 --dry-run < "$PATCH" >/dev/null 2>&1 && patch -p1 -F3 < "$PATCH" >/dev/null 2>&1; then
+              WIDGET_BRIDGE=applied-fuzzy
+            else
+              # 调试包以「能编译这个分支」为先：补丁失配时回滚并跳过，不阻断构建。
+              git checkout -- . && git clean -fd
+              WIDGET_BRIDGE=skipped
+              echo "::warning::widget bridge 补丁与上游 ref 不匹配，调试包将不含桥接补丁，继续编译源码本身"
+            fi
+          fi
+          echo "WIDGET_BRIDGE=$WIDGET_BRIDGE" >> "$GITHUB_ENV"
+          echo "widget bridge patch：$WIDGET_BRIDGE"
+
+      - name: Detect Flutter version
+        id: flutter
+        shell: bash
+        run: |
+          # 调试工作流允许回退默认版本；检测到上游 pin 时仍优先使用 pin。
+          python3 scripts/detect_flutter_version.py \
+            --upstream-dir "$UPSTREAM_DIR" \
+            --override "$FLUTTER_VERSION_OVERRIDE"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.flutter.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        shell: bash
+        working-directory: ${{ github.workspace }}/.work/upstream
+        run: |
+          if [ -f .github/scripts/pub_get_with_fallback.py ]; then
+            python3 .github/scripts/pub_get_with_fallback.py
+          else
+            flutter pub get
+          fi
+
+      - name: Generate code and localizations
+        shell: bash
+        working-directory: ${{ github.workspace }}/.work/upstream
+        run: |
+          set -uo pipefail
+          dart run build_runner build --delete-conflicting-outputs || true
+          flutter gen-l10n
+
+      - name: Build unsigned iOS app
+        shell: bash
+        working-directory: ${{ github.workspace }}/.work/upstream
+        run: |
+          set -euo pipefail
+          # 「调试专用」指用途：产物只作调试，仍沿用 release 配置以便 SideStore 直接安装。
+          flutter build ios --release --no-codesign \
+            --build-name "$VERSION" \
+            --build-number "$BUILD_NUMBER"
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$IPA_DIR"
+          python3 scripts/package_ipa.py \
+            --app "$UPSTREAM_DIR/build/ios/iphoneos/Runner.app" \
+            --out "$IPA_DIR/Bugaoshan-$VERSION-debug.ipa" \
+            --expect-bundle-id io.github.thebrotherhoodofscu.bugaoshan.ios \
+            --set-short-version "$VERSION" \
+            --expect-short-version "$VERSION" \
+            --expect-build-number "$BUILD_NUMBER" \
+            | tee "$IPA_DIR/metadata.json"
+          ls -lh "$IPA_DIR"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-ipa-${{ steps.version.outputs.version }}-${{ github.run_number }}
+          path: |
+            ${{ github.workspace }}/.work/ipa/Bugaoshan-${{ steps.version.outputs.version }}-debug.ipa
+            ${{ github.workspace }}/.work/ipa/metadata.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Bugaoshan 调试构建（仅 artifact）"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            printf '| 上游 ref | `%s` |\n' "$REF"
+            printf '| 上游 commit | `%s` |\n' "${UPSTREAM_COMMIT:-unknown}"
+            printf '| 版本 | `%s (%s)` |\n' "${VERSION:-unknown}" "${BUILD_NUMBER:-unknown}"
+            printf '| 小组件桥接 | `%s` |\n' "${WIDGET_BRIDGE:-unknown}"
+            printf '| Flutter | `%s`（%s） |\n' "${FLUTTER_VERSION:-unknown}" "${FLUTTER_SOURCE:-unknown}"
+            echo
+            echo "仅上传 Actions artifact，不发布 Release，也不修改源 JSON。"
+          } >> "$GITHUB_STEP_SUMMARY"
